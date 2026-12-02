@@ -1,0 +1,7 @@
+.pio/
+.vscode/
+*.bin
+*.elf
+
+# Never commit real credentials
+src/hub/secrets.h

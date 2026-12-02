@@ -1,0 +1,9 @@
+{
+  "name": "EspNowMesh",
+  "version": "0.1.0",
+  "description": "Self-organising multi-hop mesh on top of ESP-NOW: channel-sweep discovery, hop-aware parent selection, loop detection and self-healing.",
+  "keywords": "esp-now, espnow, mesh, esp32, esp32-c3",
+  "license": "MIT",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}
