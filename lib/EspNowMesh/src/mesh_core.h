@@ -21,6 +21,7 @@ constexpr uint16_t kAckTimeoutMs = 500;   // how long a sleepy node waits for an
 constexpr uint8_t kMaxSendFailures = 3;   // failures before a node forgets its parent
 constexpr int kHopPenalty = 10;           // dB a candidate parent loses per hop
 constexpr uint8_t kRelayAll = 10;         // MSG_CONTROL index meaning "every relay"
+constexpr int kMaxRelays = 4;             // relays one repeater can drive
 
 // ---------------------------------------------------------------------------
 // Enums
@@ -223,6 +224,20 @@ inline bool parseMac(const char *s, uint8_t out[6]) {
     }
   }
   return *s == '\0';
+}
+
+// Strict parsing of a relay command from user input (serial console, HTTP):
+// relay is "all" or a single digit 0..kMaxRelays-1, on is exactly "0" or "1".
+// Anything else is rejected rather than coerced into a valid command.
+inline bool parseRelayCommand(const char *relay, const char *on, uint8_t &idx, bool &turnOn) {
+  if (relay == nullptr || on == nullptr) return false;
+  if (strcmp(relay, "all") == 0) idx = kRelayAll;
+  else if (relay[0] >= '0' && relay[0] < '0' + kMaxRelays && relay[1] == '\0') idx = relay[0] - '0';
+  else return false;
+  if (strcmp(on, "1") == 0) turnOn = true;
+  else if (strcmp(on, "0") == 0) turnOn = false;
+  else return false;
+  return true;
 }
 
 inline void formatMac(const uint8_t mac[6], char out[18]) {

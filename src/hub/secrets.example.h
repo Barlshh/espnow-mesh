@@ -8,3 +8,8 @@
 
 #define WIFI_SSID "your-network"
 #define WIFI_PASSWORD "your-password"
+
+// Login for the dashboard and /api/* (HTTP digest auth). The web UI stays
+// off until you replace "change-me".
+#define HUB_WEB_USER "admin"
+#define HUB_WEB_PASS "change-me"

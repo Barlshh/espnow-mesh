@@ -11,12 +11,17 @@
 #include <WiFi.h>
 #include <esp_now.h>
 
+#include <cmath>
+
 #include "EspNowMesh.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
 #define HUB_HAS_WIFI 1
 #include <WebServer.h>
+#if !defined(HUB_WEB_USER) || !defined(HUB_WEB_PASS)
+#error "secrets.h must define HUB_WEB_USER and HUB_WEB_PASS (see secrets.example.h)"
+#endif
 #else
 #define HUB_HAS_WIFI 0
 #endif
@@ -52,7 +57,8 @@ uint16_t hubSeq = 0;
 
 // Re-pair requests for nodes that are asleep: delivered in the ACK to their
 // next report (only works when that node talks to the hub directly).
-uint8_t pendingRepair[4][6];
+constexpr int kMaxPendingRepair = 4;
+uint8_t pendingRepair[kMaxPendingRepair][6];
 int pendingRepairCount = 0;
 
 uint32_t timeoutFor(uint8_t type) {
@@ -66,10 +72,15 @@ uint32_t timeoutFor(uint8_t type) {
 
 Node *findNode(const uint8_t mac[6], bool create) {
   Node *freeSlot = nullptr;
+  Node *oldestOffline = nullptr;
   for (auto &n : nodes) {
     if (n.used && sameMac(n.mac, mac)) return &n;
     if (!n.used && !freeSlot) freeSlot = &n;
+    if (n.used && !n.online &&
+        (!oldestOffline || millis() - n.lastSeenMs > millis() - oldestOffline->lastSeenMs))
+      oldestOffline = &n;
   }
+  if (!freeSlot) freeSlot = oldestOffline; // table full: recycle the longest-silent offline node
   if (!create || !freeSlot) return nullptr;
   memset(freeSlot, 0, sizeof(Node));
   freeSlot->used = true;
@@ -144,19 +155,25 @@ void handle(const Rx &rx) {
     return;
   }
   if (p.type != MSG_DATA) return;
+  // Readings arrive over an unauthenticated radio: never let NaN/Inf reach
+  // the node table, the JSON output or the dashboard.
+  if (!std::isfinite(p.value1) || !std::isfinite(p.value2) || !std::isfinite(p.battery)) return;
+
+  // Accept first, then ACK: a node we cannot store gets no ACK and will look
+  // for another parent. Duplicates are still ACKed, because the sender most
+  // likely retried after our previous ACK was lost.
+  bool duplicate = dedup.isDuplicate(p.origin, p.seq, millis());
+  Node *n = duplicate ? nullptr : findNode(p.origin, true);
+  if (!duplicate && !n) {
+    Serial.println("[hub] node table full");
+    return;
+  }
 
   // ACK the hop that handed us the packet, not the origin: in a multi-hop
   // path the origin is out of our radio range.
   bool directLink = sameMac(rx.src, p.origin);
   sendAck(rx.src, directLink && takePendingRepair(p.origin));
-
-  if (dedup.isDuplicate(p.origin, p.seq, millis())) return;
-
-  Node *n = findNode(p.origin, true);
-  if (!n) {
-    Serial.println("[hub] node table full");
-    return;
-  }
+  if (duplicate) return;
   n->online = true;
   n->type = p.node_type;
   n->hops = p.hop_count;
@@ -195,12 +212,17 @@ void sendControl(const uint8_t target[6], uint8_t relay, bool on) {
   radio::send(radio::kBroadcast, p);
 }
 
-void requestRepair(const uint8_t target[6]) {
+// Returns false if the queue for sleeping nodes is full.
+bool requestRepair(const uint8_t target[6]) {
   Packet p;
   initPacket(p, MSG_RESET_CMD, target, 0);
   p.seq = ++hubSeq;
   radio::send(radio::kBroadcast, p); // reaches nodes that are awake
-  if (pendingRepairCount < 4) memcpy(pendingRepair[pendingRepairCount++], target, 6);
+  for (int i = 0; i < pendingRepairCount; i++)
+    if (sameMac(pendingRepair[i], target)) return true; // already queued
+  if (pendingRepairCount >= kMaxPendingRepair) return false;
+  memcpy(pendingRepair[pendingRepairCount++], target, 6);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -252,18 +274,18 @@ void handleSerial() {
     char *a = strtok(nullptr, " ");
     char *b = strtok(nullptr, " ");
     char *c3 = strtok(nullptr, " ");
-    uint8_t mac[6];
+    uint8_t mac[6], idx;
+    bool on;
+    if (!cmd) continue; // line was only spaces
 
     if (!strcmp(cmd, "nodes")) {
       printNodes(Serial);
       Serial.println();
-    } else if (!strcmp(cmd, "relay") && parseMac(a, mac) && b && c3) {
-      uint8_t idx = !strcmp(b, "all") ? kRelayAll : (uint8_t)atoi(b);
-      sendControl(mac, idx, atoi(c3) != 0);
+    } else if (!strcmp(cmd, "relay") && parseMac(a, mac) && parseRelayCommand(b, c3, idx, on)) {
+      sendControl(mac, idx, on);
       Serial.println("ok");
     } else if (!strcmp(cmd, "repair") && parseMac(a, mac)) {
-      requestRepair(mac);
-      Serial.println("ok");
+      Serial.println(requestRepair(mac) ? "ok" : "repair queue full, try later");
     } else {
       Serial.println("commands: nodes | relay <mac> <idx|all> <0|1> | repair <mac>");
     }
@@ -275,6 +297,24 @@ void handleSerial() {
 // ---------------------------------------------------------------------------
 #if HUB_HAS_WIFI
 WebServer server(80);
+bool webEnabled = true;
+
+// Every handler starts with this. Digest auth keeps the password off the
+// wire, but plain HTTP is still readable on the LAN: see "Security model".
+bool authorised() {
+  if (server.authenticate(HUB_WEB_USER, HUB_WEB_PASS)) return true;
+  server.requestAuthentication(DIGEST_AUTH, "espnow-mesh");
+  return false;
+}
+
+// Commands must come from our own dashboard (or a non-browser client that
+// sends no Origin), not from some other web page the user has open.
+bool sameOrigin() {
+  String origin = server.header("Origin");
+  if (origin.isEmpty() || origin == "http://" + WiFi.localIP().toString()) return true;
+  server.send(403, "text/plain", "cross-origin request refused");
+  return false;
+}
 
 const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -302,8 +342,15 @@ r();setInterval(r,3000);
 </script></body></html>)HTML";
 
 void setupWeb() {
-  server.on("/", [] { server.send_P(200, "text/html", kIndexHtml); });
+  static const char *kHeaders[] = {"Origin"};
+  server.collectHeaders(kHeaders, 1);
+
+  server.on("/", [] {
+    if (!authorised()) return;
+    server.send_P(200, "text/html", kIndexHtml);
+  });
   server.on("/api/nodes", [] {
+    if (!authorised()) return;
     String body;
     struct StringPrint : Print {
       String &s;
@@ -315,24 +362,27 @@ void setupWeb() {
   });
   // POST /api/control?mac=AA:BB:..&relay=0..3|all&on=0|1
   server.on("/api/control", HTTP_POST, [] {
-    uint8_t mac[6];
-    if (!parseMac(server.arg("mac").c_str(), mac) || !server.hasArg("relay")) {
-      server.send(400, "text/plain", "need mac, relay, on");
+    if (!authorised() || !sameOrigin()) return;
+    uint8_t mac[6], idx;
+    bool on;
+    if (!parseMac(server.arg("mac").c_str(), mac) ||
+        !parseRelayCommand(server.arg("relay").c_str(), server.arg("on").c_str(), idx, on)) {
+      server.send(400, "text/plain", "need mac, relay=0..3|all, on=0|1");
       return;
     }
-    String relay = server.arg("relay");
-    sendControl(mac, relay == "all" ? kRelayAll : relay.toInt(), server.arg("on") == "1");
+    sendControl(mac, idx, on);
     server.send(202, "text/plain", "sent");
   });
   // POST /api/repair?mac=AA:BB:..
   server.on("/api/repair", HTTP_POST, [] {
+    if (!authorised() || !sameOrigin()) return;
     uint8_t mac[6];
     if (!parseMac(server.arg("mac").c_str(), mac)) {
       server.send(400, "text/plain", "need mac");
       return;
     }
-    requestRepair(mac);
-    server.send(202, "text/plain", "sent");
+    if (requestRepair(mac)) server.send(202, "text/plain", "sent");
+    else server.send(503, "text/plain", "repair queue full, try later");
   });
   server.begin();
 }
@@ -363,14 +413,20 @@ void setup() {
     Serial.println("[hub] esp_now_init failed");
     ESP.restart();
   }
+  radio::ensurePeer(radio::kBroadcast); // pinned, so commands always go out
   esp_now_register_recv_cb(onRecv);
   radio::ownMac(selfMac);
   Serial.printf("[hub] %s on channel %u\n", macStr(selfMac), radio::currentChannel());
 
 #if HUB_HAS_WIFI
-  setupWeb();
-  if (WiFi.status() == WL_CONNECTED)
-    Serial.printf("[hub] web UI: http://%s/\n", WiFi.localIP().toString().c_str());
+  if (!strcmp(HUB_WEB_PASS, "change-me")) {
+    webEnabled = false;
+    Serial.println("[hub] web UI disabled: set HUB_WEB_PASS in secrets.h");
+  } else {
+    setupWeb();
+    if (WiFi.status() == WL_CONNECTED)
+      Serial.printf("[hub] web UI: http://%s/\n", WiFi.localIP().toString().c_str());
+  }
 #endif
 }
 
@@ -386,7 +442,7 @@ void loop() {
 
   handleSerial();
 #if HUB_HAS_WIFI
-  server.handleClient();
+  if (webEnabled) server.handleClient();
 #endif
   delay(2);
 }

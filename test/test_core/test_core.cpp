@@ -98,6 +98,23 @@ void test_parse_and_format_mac() {
   TEST_ASSERT_EQUAL_STRING("AA:BB:0C:DD:EE:01", s);
 }
 
+void test_parse_relay_command_is_strict() {
+  uint8_t idx = 99;
+  bool on = false;
+  TEST_ASSERT_TRUE(parseRelayCommand("2", "1", idx, on));
+  TEST_ASSERT_EQUAL(2, idx);
+  TEST_ASSERT_TRUE(on);
+  TEST_ASSERT_TRUE(parseRelayCommand("all", "0", idx, on));
+  TEST_ASSERT_EQUAL(kRelayAll, idx);
+  TEST_ASSERT_FALSE(on);
+  TEST_ASSERT_FALSE(parseRelayCommand("abc", "1", idx, on)); // would be 0 with atoi
+  TEST_ASSERT_FALSE(parseRelayCommand("266", "1", idx, on)); // would wrap to kRelayAll
+  TEST_ASSERT_FALSE(parseRelayCommand("4", "1", idx, on));
+  TEST_ASSERT_FALSE(parseRelayCommand("1", "", idx, on));    // missing "on" is not "off"
+  TEST_ASSERT_FALSE(parseRelayCommand("1", "yes", idx, on));
+  TEST_ASSERT_FALSE(parseRelayCommand(nullptr, "1", idx, on));
+}
+
 void test_rssi_quality() {
   TEST_ASSERT_EQUAL(100, rssiToQuality(-40));
   TEST_ASSERT_EQUAL(60, rssiToQuality(-70));
@@ -114,6 +131,7 @@ int main() {
   RUN_TEST(test_dedup_filter_window);
   RUN_TEST(test_dedup_filter_evicts_oldest_when_full);
   RUN_TEST(test_parse_and_format_mac);
+  RUN_TEST(test_parse_relay_command_is_strict);
   RUN_TEST(test_rssi_quality);
   return UNITY_END();
 }

@@ -3,5 +3,5 @@
 *.bin
 *.elf
 
-# Never commit real credentials
-src/hub/secrets.h
+# Never commit real credentials, wherever the file ends up
+secrets.h

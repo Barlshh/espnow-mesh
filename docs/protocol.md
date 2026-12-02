@@ -54,8 +54,13 @@ For `MSG_CONTROL`, `value1` is the relay index (`10` = all) and `value2` is
 
 **Hub**
 - Answers every DISCOVERY with a DISCOVERY_ACK (`hop_count = 0`, its channel).
-- ACKs every DATA to the hop that delivered it, then drops duplicates
-  (same origin + seq within 5 s).
+- Drops DATA whose `value1`, `value2` or `battery` is not a finite number.
+- ACKs every DATA it accepted (duplicates included) to the hop that delivered
+  it, then drops duplicates (same origin + seq within 5 s). When the node
+  table is full it recycles the slot of the node that has been offline
+  longest; if every node is online it sends no ACK.
+- Keeps at most 16 reply-only ESP-NOW peers and evicts the least recently
+  used one, so the 20-peer limit of ESP-NOW is never reached.
 - Marks a node offline after a type-specific silence (relay 30 s,
   climate 20 min, door 13 h).
 
@@ -66,15 +71,20 @@ For `MSG_CONTROL`, `value1` is the relay index (`10` = all) and `value2` is
   chain is full; otherwise append itself, send to its parent and ACK the child.
 - DATA *from its parent* means the parent chose it as a parent (a loop): it
   leaves that parent and skips it on the next sweep.
-- CONTROL / RESET: act on it if addressed to itself; otherwise re-broadcast
-  it only if it came from its own parent.
+- CONTROL / RESET: accepted only from its own parent. Act on it if addressed
+  to itself; otherwise re-broadcast it.
 - Leaves its parent after 3 failed link-layer sends, a RESET addressed to it,
   or an ACK carrying `FLAG_REPAIR`.
 
 **Sleepy sensor**
 - Recalls parent MAC + channel from NVS; with none, sweeps channels 1–13
   after a random 100–1000 ms back-off and keeps the best-scoring answer.
-- Sends one DATA, waits 500 ms for an ACK.
+- Sends one DATA, waits 500 ms for an ACK. Only an ACK or a RESET addressed
+  to it that comes from its stored parent counts.
+
+**Discovery (all nodes)**
+- A DISCOVERY_ACK is ignored if its `hop_count` is already `kMaxHops` or its
+  `channel` is outside 1–13.
 - 3 missed ACKs in a row (counted in RTC memory across deep sleep) → forget
   the parent; the next wake runs discovery again.
 

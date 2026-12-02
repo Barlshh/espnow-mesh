@@ -16,7 +16,7 @@ const uint8_t kBroadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 bool begin(wifi_power_t txPower) {
   WiFi.mode(WIFI_STA);
   WiFi.setTxPower(txPower);
-  return esp_now_init() == ESP_OK;
+  return esp_now_init() == ESP_OK && ensurePeer(kBroadcast);
 }
 
 void setChannel(uint8_t channel) {
@@ -37,8 +37,27 @@ uint8_t currentChannel() {
 
 void ownMac(uint8_t out[6]) { esp_read_mac(out, ESP_MAC_WIFI_STA); }
 
-bool ensurePeer(const uint8_t mac[6]) {
-  if (esp_now_is_peer_exist(mac)) return true;
+namespace {
+
+// ESP-NOW holds at most ESP_NOW_MAX_TOTAL_PEER_NUM (20) peers. A hub or
+// repeater answers every node it hears, so peers added just to reply are
+// "transient": kept in a small LRU list and evicted when it is full. Peers
+// added with ensurePeer() (the parent) are never evicted.
+constexpr int kMaxTransientPeers = 16;
+struct TransientPeer {
+  bool used;
+  uint8_t mac[6];
+  uint32_t lastUsedMs;
+};
+TransientPeer gTransient[kMaxTransientPeers];
+
+TransientPeer *findTransient(const uint8_t mac[6]) {
+  for (auto &t : gTransient)
+    if (t.used && sameMac(t.mac, mac)) return &t;
+  return nullptr;
+}
+
+bool addPeer(const uint8_t mac[6]) {
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, mac, 6);
   peer.channel = 0; // 0 = whatever channel the radio is on
@@ -46,12 +65,49 @@ bool ensurePeer(const uint8_t mac[6]) {
   return esp_now_add_peer(&peer) == ESP_OK;
 }
 
+bool ensureTransientPeer(const uint8_t mac[6]) {
+  if (TransientPeer *t = findTransient(mac)) {
+    t->lastUsedMs = millis();
+    return true;
+  }
+  if (esp_now_is_peer_exist(mac)) return true; // pinned (parent, broadcast)
+
+  TransientPeer *slot = nullptr;
+  for (auto &t : gTransient) {
+    if (!t.used) {
+      slot = &t;
+      break;
+    }
+    if (!slot || millis() - t.lastUsedMs > millis() - slot->lastUsedMs) slot = &t;
+  }
+  if (slot->used) {
+    esp_now_del_peer(slot->mac);
+    slot->used = false;
+  }
+  if (!addPeer(mac)) return false;
+  slot->used = true;
+  memcpy(slot->mac, mac, 6);
+  slot->lastUsedMs = millis();
+  return true;
+}
+
+} // namespace
+
+bool ensurePeer(const uint8_t mac[6]) {
+  if (TransientPeer *t = findTransient(mac)) {
+    t->used = false; // promote to pinned: it stays a peer, just no longer evictable
+    return true;
+  }
+  return esp_now_is_peer_exist(mac) || addPeer(mac);
+}
+
 void dropPeer(const uint8_t mac[6]) {
+  if (TransientPeer *t = findTransient(mac)) t->used = false;
   if (esp_now_is_peer_exist(mac)) esp_now_del_peer(mac);
 }
 
 esp_err_t send(const uint8_t mac[6], const Packet &p) {
-  ensurePeer(mac);
+  if (!ensureTransientPeer(mac)) return ESP_ERR_ESPNOW_FULL;
   return esp_now_send(mac, reinterpret_cast<const uint8_t *>(&p), sizeof(p));
 }
 
@@ -105,6 +161,8 @@ void onDiscoveryRecv(const esp_now_recv_info_t *info, const uint8_t *data, int l
   memcpy(&p, data, sizeof(p));
   if (p.type != MSG_DISCOVERY_ACK) return;
   if (p.node_type != ROLE_HUB && p.node_type != ROLE_REPEATER) return;
+  if (p.hop_count >= kMaxHops) return; // joining it would exceed the hop limit
+  if (p.channel && (p.channel < kFirstChannel || p.channel > kLastChannel)) return;
   for (int i = 0; i < gIgnoreCount; i++)
     if (sameMac(gIgnore[i], info->src_addr)) return;
 
@@ -168,19 +226,24 @@ RTC_DATA_ATTR int8_t rtcLastRssi = -127;
 RTC_DATA_ATTR uint8_t rtcFailures = 0;
 
 uint8_t gSelf[6];
+uint8_t gParent[6];
 volatile bool gGotAck = false;
 volatile bool gRepair = false;
 volatile int8_t gAckRssi = -127;
 
 void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   if (!isValid(data, len)) return;
+  // Only our parent may ACK us or relay a re-pair request to us. (A MAC is
+  // easy to spoof, so this filters noise and casual misuse, not an attacker;
+  // see "Security model" in the README.)
+  if (!sameMac(info->src_addr, gParent)) return;
   Packet p;
   memcpy(&p, data, sizeof(p));
   if (p.type == MSG_ACK) {
     gAckRssi = info->rx_ctrl->rssi;
     gRepair = (p.flags & FLAG_REPAIR) != 0;
     gGotAck = true;
-  } else if (p.type == MSG_RESET_CMD && (sameMac(p.origin, gSelf) || isZeroMac(p.origin))) {
+  } else if (p.type == MSG_RESET_CMD && sameMac(p.origin, gSelf)) {
     gRepair = true;
     gGotAck = true;
   }
@@ -214,6 +277,7 @@ Result send(Packet &pkt, wifi_power_t txPower) {
   }
 
   radio::setChannel(link.channel);
+  memcpy(gParent, link.mac, 6);
   esp_now_register_recv_cb(onRecv);
 
   memcpy(pkt.origin, gSelf, 6);

@@ -12,11 +12,14 @@
 #include <Preferences.h>
 #include <esp_now.h>
 
+#include <cmath>
+
 #include "EspNowMesh.h"
 
 #ifndef RELAY_COUNT
 #define RELAY_COUNT 4
 #endif
+static_assert(RELAY_COUNT >= 0 && RELAY_COUNT <= mesh::kMaxRelays, "RELAY_COUNT must be 0..4");
 
 using namespace mesh;
 
@@ -24,8 +27,8 @@ using namespace mesh;
 // Hardware (ESP32-C3 SuperMini)
 // ---------------------------------------------------------------------------
 constexpr int kLedPin = 8;
-constexpr int kRelayPins[4] = {0, 1, 2, 3};  // active-LOW relay module
-constexpr int kSwitchPins[4] = {4, 5, 6, 7}; // external pull-up + RC filter, switch to GND
+constexpr int kRelayPins[kMaxRelays] = {0, 1, 2, 3};  // active-LOW relay module
+constexpr int kSwitchPins[kMaxRelays] = {4, 5, 6, 7}; // external pull-up + RC filter, switch to GND
 constexpr uint32_t kDebounceMs = 50;
 constexpr uint32_t kStatusIntervalMs = 5000;
 
@@ -208,6 +211,8 @@ void rememberChild(const uint8_t mac[6]) {
 // Packet handling
 // ---------------------------------------------------------------------------
 void handleControl(const Packet &p) {
+  // Range-check the float before converting: out-of-range float -> int is UB.
+  if (!std::isfinite(p.value1) || p.value1 < 0 || p.value1 > kRelayAll) return;
   bool on = p.value2 > 0.5f;
   int idx = (int)p.value1;
   if (idx == kRelayAll) {
@@ -230,13 +235,13 @@ void handle(const Rx &rx) {
   bool fromParent = state == State::Connected && sameMac(rx.src, parent.mac);
   if (fromParent) parentRssi = rx.rssi;
 
-  // Addressed to us
-  if (sameMac(p.origin, selfMac) && p.type == MSG_CONTROL) {
-    handleControl(p);
-    return;
-  }
-  if (sameMac(p.origin, selfMac) && p.type == MSG_RESET_CMD) {
-    dropParent("re-pair requested");
+  // Addressed to us. Commands travel down the tree, so they must arrive from
+  // our parent. (MACs can be spoofed: this filters stray traffic, it is not
+  // authentication; see "Security model" in the README.)
+  if (sameMac(p.origin, selfMac) && (p.type == MSG_CONTROL || p.type == MSG_RESET_CMD)) {
+    if (!fromParent) return;
+    if (p.type == MSG_CONTROL) handleControl(p);
+    else dropParent("re-pair requested");
     return;
   }
 

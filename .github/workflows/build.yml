@@ -4,15 +4,20 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install platformio
+      - run: pip install "platformio==6.2.0"
       - run: pio test -e native
 
   firmware:
@@ -21,13 +26,22 @@ jobs:
       matrix:
         env: [hub, repeater, sensor_door, sensor_sht30]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.platformio
           key: pio-${{ matrix.env }}-${{ hashFiles('platformio.ini') }}
-      - run: pip install platformio
+      - run: pip install "platformio==6.2.0"
       - run: pio run -e ${{ matrix.env }}
+      # The web UI is compiled only when secrets.h exists; build it with the
+      # placeholder values so that code path is checked too.
+      - name: hub with Wi-Fi and web UI
+        if: matrix.env == 'hub'
+        run: |
+          cp src/hub/secrets.example.h src/hub/secrets.h
+          pio run -e hub

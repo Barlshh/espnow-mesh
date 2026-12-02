@@ -125,7 +125,9 @@ cp src/hub/secrets.example.h src/hub/secrets.h   # then edit, it is git-ignored
 ```
 
 With credentials, the hub joins your router and the mesh runs on the router's
-channel. Nodes find that channel themselves. The hub then serves:
+channel. Nodes find that channel themselves. Set `HUB_WEB_USER` and
+`HUB_WEB_PASS` too: the web UI stays off while the password is the example's
+`change-me`. The hub then serves, behind HTTP digest auth:
 
 | Endpoint | |
 |---|---|
@@ -195,11 +197,29 @@ Where the others are ahead today: EspNowFloodingMesh and mesh_now offer
 encryption, EspNowFloodingMesh ships an MQTT gateway, and zh_network
 supports the ESP8266. See the roadmap below.
 
+## Security model
+
+Read this before you wire anything important to the mesh.
+
+- **Mesh traffic is neither encrypted nor authenticated.** Anyone within radio
+  range can read the readings, pretend to be a node or the hub, switch relays
+  and force nodes to re-pair. Nodes only accept commands and ACKs from their
+  own parent, but a MAC address is easy to spoof, so that only keeps out stray
+  traffic. Do not use the mesh for locks, heaters, alarms or other
+  safety-relevant loads until signed packets land (see the roadmap).
+- **The web UI is protected by a password, but runs over plain HTTP.** Digest
+  auth keeps the password itself off the wire, while readings and commands
+  are still visible to anyone who can watch your LAN traffic. Commands from
+  other web pages are refused. Keep the hub on a trusted network, ideally an
+  isolated IoT network, and never forward its port to the internet.
+- **Report vulnerabilities privately**, see [SECURITY.md](SECURITY.md).
+
 ## Limitations and roadmap
 
-- Traffic is **not encrypted**. ESP-NOW supports per-peer encryption, but it
-  does not cover broadcast, which discovery depends on. Signed packets
-  (HMAC over the payload) are the planned fix.
+- Traffic is **not encrypted or authenticated** (see
+  [Security model](#security-model)). ESP-NOW supports per-peer encryption,
+  but it does not cover broadcast, which discovery depends on. Signed packets
+  (HMAC over the payload, with a counter against replays) are the planned fix.
 - The hub keeps its node table in RAM only, so the list is rebuilt after a
   reboot as nodes report in.
 - A re-pair request reaches a sleeping sensor only if it talks to the hub
