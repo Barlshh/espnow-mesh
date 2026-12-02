@@ -166,6 +166,35 @@ docs/protocol.md    packet layout and per-role rules
   mesh follows the router's channel. If the router changes channel, nodes miss
   three sends, rediscover, and find the hub on the new channel.
 
+## Related work
+
+There are other good options for meshing ESP32 boards. This project takes a
+different set of trade-offs from them:
+
+| Project | Transport | Routing | Notes |
+|---|---|---|---|
+| [painlessMesh](https://github.com/gmag11/painlessMesh) | Wi-Fi (SoftAP + STA, TCP) | self-organising tree over IP | the most popular Arduino mesh; nodes stay awake |
+| [ESP-MESH-LITE](https://github.com/espressif/esp-mesh-lite) | Wi-Fi (SoftAP + STA) | tree, every node has IP access | Espressif's official ESP-IDF solution |
+| [EspNowFloodingMesh](https://github.com/arttupii/EspNowFloodingMesh) | ESP-NOW broadcast | managed flooding with a hop limit | Arduino; shared-key encryption and an MQTT gateway |
+| [mesh_now](https://components.espressif.com/components/nellowtcs/mesh_now) | ESP-NOW | multi-hop with TTL | ESP-IDF component; optional payload encryption |
+| [zh_network](https://github.com/aZholtikov/zh_network) | ESP-NOW | multi-hop | ESP-IDF and ESP8266 RTOS SDK |
+| **espnow-mesh** (this repo) | ESP-NOW unicast up, broadcast down | tree: each node picks one parent by `RSSI − 10 × hops` | Arduino / PlatformIO; built around deep-sleeping sensors |
+
+What sets this one apart:
+
+- **Tree routing instead of flooding.** Upstream data travels one unicast hop
+  at a time toward the hub, and each hop is acknowledged at the link layer.
+  That keeps airtime low, and the hub learns the full path of every reading.
+- **Designed for nodes that are asleep almost all the time.** The parent and
+  channel are remembered across deep sleep, so a wake-up costs one packet and
+  one ACK. Self-healing state is kept in RTC memory.
+- **Visible topology.** The hub's dashboard shows each node's path, link
+  quality and battery. The routing logic is unit-tested on the host.
+
+Where the others are ahead today: EspNowFloodingMesh and mesh_now offer
+encryption, EspNowFloodingMesh ships an MQTT gateway, and zh_network
+supports the ESP8266. See the roadmap below.
+
 ## Limitations and roadmap
 
 - Traffic is **not encrypted**. ESP-NOW supports per-peer encryption, but it
